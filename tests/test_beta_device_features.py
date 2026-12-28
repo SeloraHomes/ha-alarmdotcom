@@ -11,7 +11,7 @@ from _pyalarmdotcomajax.websocket.client import WebSocketClient
 from homeassistant.components.light import ATTR_BRIGHTNESS, ATTR_COLOR_TEMP_KELVIN, ATTR_RGB_COLOR, ColorMode
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 import custom_components.alarmdotcom  # noqa: F401
 from custom_components.alarmdotcom import camera_detection
@@ -42,6 +42,25 @@ def test_scene_actions(packed, expected):
 def test_camera_classification(event, extra, expected):
     """Rule changes and unknown classifications must not create detections."""
     assert detected_objects(event, extra) == expected
+
+
+def test_camera_analytics_debug_excludes_private_event_fields(caplog):
+    """Report allowlisted classifications without raw input or unrelated events."""
+    with caplog.at_level("DEBUG", logger=camera_detection.__name__):
+        camera_detection.log_camera_detection(DeviceActivityMessage(
+            id="123-45", event_type=71,
+            extra="cnff=Human%2CVehicle%2Cunknown-private-value&token=private-token",
+        ), sources={"123-45": 2})
+        camera_detection.log_camera_detection(DeviceActivityMessage(
+            id="123-45", event_type=210, extra="category=99999",
+        ))
+        camera_detection.log_camera_detection(DeviceActivityMessage(
+            id="123-45", event_type=163, extra="token=scene-secret",
+        ))
+    assert caplog.messages == [
+        "Camera analytics event type=71 classifications=person, vehicle source=2",
+        "Camera analytics event type=210 classifications=none",
+    ]
 
 
 def test_activity_parser_preserves_device_scope_without_raw_fields():

@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from homeassistant.core import HomeAssistant
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 # homeassistant.components.camera imports PyTurboJPEG at module level, and the
 # test helper does not install component requirements. Skip rather than fail
@@ -71,7 +71,7 @@ async def test_concurrent_browser_requests_wait_for_current_fetch(hass: HomeAssi
     release = asyncio.Event()
     fresh = {"cameraAuthToken": "synthetic-fresh"}
 
-    async def fetch(_camera_id: str) -> dict:
+    async def fetch(_camera_id: str, *, preferred_transport: str = "endToEnd") -> dict:
         started.set()
         await release.wait()
         return fresh
@@ -84,7 +84,7 @@ async def test_concurrent_browser_requests_wait_for_current_fetch(hass: HomeAssi
     assert not second.done()
     release.set()
     assert await asyncio.gather(first, second) == [fresh, fresh]
-    camera._session.get_stream_info.assert_awaited_once_with("cam-1")
+    camera._session.get_stream_info.assert_awaited_once_with("cam-1", preferred_transport="endToEnd")
 
 
 @pytest.mark.parametrize("result", [None, RuntimeError("synthetic-failure")])
@@ -125,3 +125,12 @@ async def test_camera_without_live_view_never_requests_stream_tokens(hass: HomeA
     assert await camera.async_get_webrtc_config() is None
     session.get_stream_info.assert_not_awaited()
     assert camera._remove_refresh is None
+
+
+async def test_setup_passes_explicit_janus_preference_to_camera(hass: HomeAssistant) -> None:
+    """Accounts affected by #172 can select the working path through options."""
+    (camera,) = await _setup(hass, {"camera_stream_transport": "janus"})
+    camera.async_write_ha_state = MagicMock()
+    camera._session.get_stream_info = AsyncMock(return_value={"streamType": "janus"})
+    await camera.async_get_webrtc_config()
+    camera._session.get_stream_info.assert_awaited_once_with("cam-1", preferred_transport="janus")

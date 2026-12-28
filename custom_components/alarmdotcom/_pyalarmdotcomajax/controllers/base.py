@@ -112,6 +112,7 @@ class BaseController(ABC, Generic[AdcResourceT]):
     # to the 'events' list. To receive property changes (like temperature changes), add ResourcePropertyChangeType
     # values to the 'property_changes' list. A controller must have this set to receive any real-time updates.
     _supported_resource_events: ClassVar[SupportedResourceEvents | None] = None
+    _refresh_connection_states: ClassVar[frozenset[WebSocketState]] = frozenset({WebSocketState.RECONNECTED})
     # Maps websocket events to states.
     _event_state_map: ClassVar[MappingProxyType[ResourceEventType, Enum] | None] = None
     # Indicates whether this controller is a device controller.
@@ -361,7 +362,8 @@ class BaseController(ABC, Generic[AdcResourceT]):
                 # Still present on the account, so it must not be unregistered below.
                 discovered_resource_ids.add(resource.id)
                 continue
-            if await self._register_or_update_resource(resource) is not None:
+            prepared_resource = self._prepare_refresh_resource(resource, fetch_started)
+            if await self._register_or_update_resource(prepared_resource) is not None:
                 discovered_resource_ids.update({resource.id})
 
         # Unregister devices that failed to be instantiated or (in the case of multi-device endpoints) appeared in
@@ -407,6 +409,10 @@ class BaseController(ABC, Generic[AdcResourceT]):
         )
         return True
 
+    def _prepare_refresh_resource(self, resource: Resource, fetch_started: float | None) -> Resource:
+        """Allow a controller to qualify a newly fetched snapshot before publishing it."""
+        return resource
+
     def _keep_local_state(self, resource: Resource) -> bool:
         """
         Whether a refresh should leave this already-registered resource as it is.
@@ -429,8 +435,8 @@ class BaseController(ABC, Generic[AdcResourceT]):
     async def _base_handle_event(self, message: EventBrokerMessage) -> None:
         """Universal event handling for WebSockets messages."""
 
-        # Refresh endpoint on websocket reconnect.
-        if isinstance(message, ConnectionEvent) and message.current_state == WebSocketState.RECONNECTED:
+        # Refresh this controller on its configured WebSocket connection events.
+        if isinstance(message, ConnectionEvent) and message.current_state in self._refresh_connection_states:
             try:
                 return await self._refresh()
             except NotAuthorized:
@@ -438,7 +444,7 @@ class BaseController(ABC, Generic[AdcResourceT]):
                 # have that feature. Swallow the error here so one unsupported controller
                 # doesn't crash the reconnect refresh for all other controllers.
                 log.debug(
-                    "[%s] Skipping reconnect refresh — endpoint not authorized for this account (423).",
+                    "[%s] Skipping connection refresh — endpoint not authorized for this account (423).",
                     self.resource_type.name,
                 )
 
@@ -554,6 +560,10 @@ class BaseController(ABC, Generic[AdcResourceT]):
         if ((existing_adc_resource := self.get(resource.id)) is not None) and (
             existing_adc_resource.attributes == new_adc_resource.attributes
         ):
+            # Retain a fresh API snapshot even if its parsed values are unchanged.
+            # A pending contact pulse uses raw-resource identity to avoid overriding
+            # a newer authoritative snapshot. Do not emit redundant state events.
+            self._resources[resource.id] = new_adc_resource
             return resource.id
 
         try:

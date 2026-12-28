@@ -15,7 +15,7 @@ import pytest
 from homeassistant import config_entries, data_entry_flow
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 import custom_components.alarmdotcom._pyalarmdotcomajax as pyadc
 from custom_components.alarmdotcom.const import (
@@ -28,8 +28,10 @@ from custom_components.alarmdotcom.const import (
     CONF_OPTIONS_DEFAULT,
     CONF_OTP,
     CONF_OTP_METHOD,
+    CONF_PROVIDER,
     CONF_REMOVE_ARM_CODE,
     DOMAIN,
+    PROVIDER_TELUS,
 )
 
 VALID_CREDS = {CONF_USERNAME: "test@example.com", CONF_PASSWORD: "hunter2"}
@@ -51,20 +53,25 @@ async def test_user_step_shows_form(hass: HomeAssistant) -> None:
     assert result["errors"] == {}
 
 
+@pytest.mark.parametrize("provider", [None, PROVIDER_TELUS])
 async def test_full_flow_success_no_otp(
-    hass: HomeAssistant, mock_bridge_class, mock_bridge, mock_setup_entry
+    hass: HomeAssistant, mock_bridge_class, mock_bridge, mock_setup_entry, provider,
 ) -> None:
     """A user without 2FA enabled logs in and gets a config entry immediately."""
     result = await _start_user_flow(hass)
 
-    result = await hass.config_entries.flow.async_configure(
-        result["flow_id"], VALID_CREDS
-    )
+    credentials = dict(VALID_CREDS)
+    if provider:
+        credentials[CONF_PROVIDER] = provider
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], credentials)
 
     assert result["type"] == data_entry_flow.FlowResultType.CREATE_ENTRY
+    mock_bridge.fetch_full_state.assert_not_awaited()
     assert result["title"] == "Test System (test@example.com)"
     assert result["data"][CONF_USERNAME] == VALID_CREDS[CONF_USERNAME]
     assert result["data"][CONF_PASSWORD] == VALID_CREDS[CONF_PASSWORD]
+    assert result["data"].get(CONF_PROVIDER) == provider
+    assert mock_bridge_class.call_args.kwargs["telus"] is (provider == PROVIDER_TELUS)
 
     # Unique ID should be the Alarm.com system ID, not something derived
     # from the username - this is what prevents a user from accidentally
@@ -105,6 +112,49 @@ async def test_login_failure_modes(
     assert result["type"] == data_entry_flow.FlowResultType.FORM
     assert result["step_id"] == "user"
     assert result["errors"] == {"base": expected_error}
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_sign_in_timeout_reports_login_step_at_warning_level(
+    hass: HomeAssistant, mock_bridge_class, mock_bridge, caplog: pytest.LogCaptureFixture, wrapped
+) -> None:
+    """The default log identifies the last login step without exception contents."""
+    mock_bridge.auth_controller.login_step = "looking up dealer information"
+    timeout = TimeoutError("private-response-sentinel")
+    if wrapped:
+        error = pyadc.ServiceUnavailable()
+        error.__cause__ = timeout
+        mock_bridge.login.side_effect = error
+    else:
+        mock_bridge.login.side_effect = timeout
+    form = await _start_user_flow(hass)
+
+    result = await hass.config_entries.flow.async_configure(form["flow_id"], VALID_CREDS)
+
+    assert result["errors"] == {"base": "cannot_connect"}
+    assert "sign-in failed during looking up dealer information" in caplog.text
+    assert ("cause=TimeoutError" if wrapped else "(TimeoutError)") in caplog.text
+    assert "private-response-sentinel" not in caplog.text
+
+
+async def test_system_lookup_failure_logs_safe_stage_and_returns_form(
+    hass: HomeAssistant, mock_bridge_class, mock_bridge, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A post-login failure stays in setup and its message is omitted from logs."""
+    mock_bridge.fetch_active_system.side_effect = TimeoutError("private-response-sentinel")
+    caplog.set_level("INFO", logger="custom_components.alarmdotcom.config_flow")
+    form = await _start_user_flow(hass)
+
+    result = await hass.config_entries.flow.async_configure(form["flow_id"], VALID_CREDS)
+
+    assert result["type"] == data_entry_flow.FlowResultType.FORM
+    assert result["step_id"] == "user"
+    assert result["errors"] == {"base": "cannot_connect"}
+    assert "sign-in completed" in caplog.text
+    assert "active system lookup failed" in caplog.text
+    assert "(TimeoutError)" in caplog.text
+    assert form["flow_id"] in caplog.text
+    assert "private-response-sentinel" not in caplog.text
 
 
 async def test_must_configure_mfa_aborts(hass: HomeAssistant, mock_bridge_class, mock_bridge) -> None:
@@ -153,7 +203,7 @@ async def test_otp_flow_with_method_selection(
 
 
 async def test_otp_flow_auto_skips_method_selection_for_app_only(
-    hass: HomeAssistant, mock_bridge_class, mock_bridge
+    hass: HomeAssistant, mock_bridge_class, mock_bridge, mock_setup_entry
 ) -> None:
     """
     If authenticator-app is the ONLY enabled method, skip straight to the OTP prompt.
@@ -171,8 +221,13 @@ async def test_otp_flow_auto_skips_method_selection_for_app_only(
     )
 
     assert result["type"] == data_entry_flow.FlowResultType.FORM
-    assert result["step_id"] == "otp_submit"
+    assert result["step_id"] == "otp_app_submit"
     mock_bridge.auth_controller.request_otp.assert_not_awaited()
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_OTP: "123456"}
+    )
+    assert result["type"] == data_entry_flow.FlowResultType.CREATE_ENTRY
+    assert mock_bridge.auth_controller.submit_otp.await_args.kwargs["method"] == pyadc.OtpType.app
 
 
 async def test_otp_method_selection_shows_masked_destinations(
@@ -252,11 +307,9 @@ async def test_otp_submit_does_not_claim_a_code_was_sent_for_app_only(
         result["flow_id"], VALID_CREDS
     )
 
-    assert result["step_id"] == "otp_submit"
-    assert (
-        result["description_placeholders"]["destination"]
-        == "from your authenticator app"
-    )
+    # The app method has its own step, whose text asks for the app's code.
+    assert result["step_id"] == "otp_app_submit"
+    assert not result.get("description_placeholders")
 
 
 async def test_reauth_reuses_stored_mfa_token(
@@ -324,7 +377,7 @@ async def test_reauth_discards_a_rejected_mfa_token(
         result["flow_id"], VALID_CREDS
     )
 
-    assert result["step_id"] == "otp_submit"
+    assert result["step_id"] == "otp_app_submit"
     assert mock_bridge.auth_controller.mfa_cookie == ""
 
     result = await hass.config_entries.flow.async_configure(
@@ -353,7 +406,7 @@ async def test_invalid_otp_code_shows_error(
     )
 
     assert result["type"] == data_entry_flow.FlowResultType.FORM
-    assert result["step_id"] == "otp_submit"
+    assert result["step_id"] == "otp_app_submit"
     assert result["errors"] == {"base": "invalid_otp"}
 
 
@@ -499,3 +552,23 @@ async def test_app_otp_has_no_resend_control(hass, mock_bridge_class, mock_bridg
     result = await hass.config_entries.flow.async_configure(result["flow_id"], VALID_CREDS)
     assert "resend_code" not in result["data_schema"].schema
     mock_bridge.auth_controller.request_otp.assert_not_awaited()
+
+
+async def test_camera_transport_option_is_offered_and_persisted(hass: HomeAssistant) -> None:
+    """The options UI restores endToEnd by default and offers Janus without code edits."""
+    entry = MockConfigEntry(domain=DOMAIN, unique_id="12345", data=VALID_CREDS)
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_REMOVE_ARM_CODE: False},
+    )
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_ARM_HOME: [], CONF_ARM_AWAY: [], CONF_ARM_NIGHT: []},
+    )
+    schema = result["data_schema"]
+    defaults = schema({"activity_poll_interval": 15, "full_state_poll_interval": 5})
+    assert defaults["camera_stream_transport"] == "endToEnd"
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {**defaults, "camera_stream_transport": "janus"},
+    )
+    assert result["data"]["camera_stream_transport"] == "janus"

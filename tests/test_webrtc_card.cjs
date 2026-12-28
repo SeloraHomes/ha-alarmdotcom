@@ -405,3 +405,128 @@ test("a camera without live view shows a message once and stops retrying", async
   assert.equal(card._retryTimer, null);
   assert.equal(requests, 1);
 });
+
+test("brief connections cannot renew the retry budget indefinitely", () => {
+  const { card, timers } = loadCard();
+  card.config = { entity: "camera.test" };
+  card.renderPlaceholder = () => {};
+  let exhausted = 0;
+  card._showReconnectButton = () => { exhausted++; };
+  for (let attempt = 0; attempt < 6; attempt++) {
+    card.pc = { iceConnectionState: "connected", close() {} };
+    card._markConnected();
+    card._scheduleRetry("Stream ended");
+    if (card._retryTimer) {
+      clearTimeout(card._retryTimer);
+      timers.delete(card._retryTimer);
+      card._retryTimer = null;
+    }
+  }
+  assert.equal(card._retryCount, 5);
+  assert.equal(exhausted, 1);
+  assert.equal(card._stableTimer, null);
+});
+
+test("retry count resets only after a stable live connection", () => {
+  const { card, timers } = loadCard();
+  card._retryCount = 3;
+  card.pc = { iceConnectionState: "connected", close() {} };
+  card._markConnected();
+  assert.equal(card._retryCount, 3);
+  timers.get(card._stableTimer)();
+  assert.equal(card._retryCount, 0);
+});
+
+test("late stability callback cannot reset a replacement stream's budget", () => {
+  const { card, timers } = loadCard();
+  card._retryCount = 3;
+  card.pc = { iceConnectionState: "connected", close() {} };
+  card._markConnected();
+  const stale = timers.get(card._stableTimer);
+  card._teardownStream();
+  card._retryCount = 4;
+  stale();
+  assert.equal(card._retryCount, 4);
+});
+
+test("frequent recoveries have a rolling cap even after stable periods", () => {
+  const { card, timers } = loadCard();
+  card.renderPlaceholder = () => {};
+  let exhausted = 0;
+  card._showReconnectButton = () => { exhausted++; };
+  for (let attempt = 0; attempt < 11; attempt++) {
+    card._retryCount = 0; // Simulate each connection surviving the stability period.
+    card._scheduleRetry("Stream ended");
+    if (card._retryTimer) {
+      timers.delete(card._retryTimer);
+      card._retryTimer = null;
+    }
+  }
+  assert.equal(card._retryWindow.length, 10);
+  assert.equal(exhausted, 1);
+});
+
+test("brief dashboard reparenting cannot reset an exhausted retry budget", () => {
+  const { card } = loadCard();
+  card.querySelector = () => null;
+  card._retryCount = 5;
+  card.disconnectedCallback();
+  card.connectedCallback();
+  assert.equal(card._retryCount, 5);
+});
+
+
+test("Janus candidates arriving before the offer are retained and applied after it", async () => {
+  const { card } = loadCard();
+  const events = [];
+  const pc = { remoteDescription: null,
+    setRemoteDescription: async function(description) { this.remoteDescription = description; events.push("offer"); },
+    addIceCandidate: async function(candidate) { assert.ok(this.remoteDescription); events.push(candidate); },
+  };
+  card.pc = pc;
+  const generation = card._streamGeneration;
+  const candidate = { candidate: "candidate:fixture", sdpMid: "v", sdpMLineIndex: 0 };
+  await card._addRemoteCandidate(pc, candidate, generation);
+  assert.equal(events.length, 0);
+  await card._setRemoteDescription(pc, { type: "offer", sdp: "fixture" }, generation);
+  assert.equal(events[0], "offer");
+  assert.equal(events[1], candidate);
+  assert.equal(card._remoteCandidates.has(pc), false);
+});
+
+test("Janus completion markers become browser end-of-candidates after the offer", async () => {
+  const { card } = loadCard();
+  const received = [];
+  const pc = { remoteDescription: null,
+    setRemoteDescription: async function(value) { this.remoteDescription = value; },
+    addIceCandidate: async (candidate) => received.push(candidate),
+  };
+  card.pc = pc;
+  await card._addRemoteCandidate(pc, { completed: true }, card._streamGeneration);
+  await card._setRemoteDescription(pc, { type: "offer", sdp: "fixture" }, card._streamGeneration);
+  assert.deepEqual(received, [null]);
+});
+
+test("remote candidates from a replaced stream cannot reach its replacement", async () => {
+  const { card } = loadCard();
+  const oldPc = { remoteDescription: {}, addIceCandidate: () => assert.fail("stale candidate applied") };
+  const oldGeneration = card._streamGeneration;
+  card._streamGeneration++;
+  card.pc = {};
+  await card._addRemoteCandidate(oldPc, { candidate: "stale" }, oldGeneration);
+});
+
+test("a rejected queued candidate does not discard the remaining candidates", async () => {
+  const { card } = loadCard();
+  const received = [];
+  const pc = { remoteDescription: null,
+    setRemoteDescription: async function(value) { this.remoteDescription = value; },
+    addIceCandidate: async (candidate) => { if (candidate.bad) throw new Error("fixture"); received.push(candidate); },
+  };
+  card.pc = pc;
+  await card._addRemoteCandidate(pc, { bad: true }, card._streamGeneration);
+  const good = { candidate: "valid" };
+  await card._addRemoteCandidate(pc, good, card._streamGeneration);
+  await card._setRemoteDescription(pc, { type: "offer", sdp: "fixture" }, card._streamGeneration);
+  assert.equal(received[0], good);
+});
