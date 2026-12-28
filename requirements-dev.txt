@@ -10,6 +10,9 @@ homeassistant==2026.10.4
 pytest-homeassistant-custom-component==0.13.375
 pytest==9.0.3
 pytest-asyncio==1.4.0
+# habluetooth 10 dropped util.recover_adapter, which the helper above still
+# patches in every test's setup. Drop this cap once the helper stops patching it.
+habluetooth<10
 # homeassistant.components.camera imports it at module level (camera tests).
 PyTurboJPEG==2.6.1
 
