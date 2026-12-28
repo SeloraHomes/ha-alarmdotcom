@@ -26,6 +26,8 @@ from custom_components.alarmdotcom.camera_api import AlarmCameraSession
 def _session_returning(body: dict) -> AlarmCameraSession:
     """Build a session whose stream-info request returns this body."""
     session = MagicMock(spec=AlarmCameraSession)
+    # Set per instance (per provider), so the class spec doesn't carry it.
+    session.api_url = "https://www.alarm.com/web/api/"
 
     response = MagicMock()
     response.json = AsyncMock(return_value=body)

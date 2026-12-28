@@ -1,3 +1,34 @@
+/*
+ * Earlier Alarm.com WebRTC card implementation: kjjohnsen
+ * https://github.com/kjjohnsen/HomeAssistantADCCameraIntegration
+ * First published there on February 14, 2026. The initial card added to this
+ * project on March 20, 2026 shares this implementation's foundation.
+ * Subsequent integration, security and playback changes are maintained here.
+ * Retained upstream license notice for the shared portions follows.
+ *
+ * MIT License
+ *
+ * Copyright (c) 2026 kjjohnsen
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
 // Alarm.com WebRTC card: tokens are retrieved over authenticated HA websocket.
 
 class AlarmWebRTCCard extends HTMLElement {
@@ -17,6 +48,10 @@ class AlarmWebRTCCard extends HTMLElement {
     this._retryCount = 0;
     this._maxRetries = 5;
     this._retryDelayMs = 4000;
+    this._stableTimer = null;
+    this._retryWindow = [];
+    this._wasRemoved = false;
+    this._remoteCandidates = new WeakMap();
     this.pc = null;
     this.ws = null;
     this.remoteId = null;
@@ -299,6 +334,7 @@ class AlarmWebRTCCard extends HTMLElement {
     this.querySelector("#reconnect-btn").addEventListener("click", () => {
       this._log("Manual reconnect");
       this._retryCount = 0;
+      this._retryWindow = [];
       this._requesting = false;
       this._connecting = false;
       this._connected = false;
@@ -324,13 +360,19 @@ class AlarmWebRTCCard extends HTMLElement {
     this._secureConfig = null;
     this._teardownStream();
 
-    if (this._retryCount >= this._maxRetries) {
+    // Also limit repeated short-lived successes: they must not turn a kiosk
+    // into an endless reconnect loop by continually renewing its retry budget.
+    const now = Date.now();
+    this._retryWindow = this._retryWindow.filter((at) => now - at < 10 * 60 * 1000);
+    if (this._retryCount >= this._maxRetries || this._retryWindow.length >= 10) {
+      this._retryCount = this._maxRetries;
       this._log("Max retries reached", reason);
       this._showReconnectButton(`Stream unavailable (${reason})`);
       return;
     }
 
     this._retryCount += 1;
+    this._retryWindow.push(now);
     this._log(
       `Scheduling retry ${this._retryCount}/${this._maxRetries} in ${this._retryDelayMs}ms`,
       reason
@@ -400,6 +442,8 @@ class AlarmWebRTCCard extends HTMLElement {
     this._statsTimer = null;
     clearTimeout(this._iceGraceTimer);
     this._iceGraceTimer = null;
+    clearTimeout(this._stableTimer);
+    this._stableTimer = null;
     if (this._janusKeepalive) {
       clearInterval(this._janusKeepalive);
       this._janusKeepalive = null;
@@ -439,7 +483,20 @@ class AlarmWebRTCCard extends HTMLElement {
     this._connected = true;
     this._connecting = false;
     this._requesting = false;
-    this._retryCount = 0;
+    // Receiving a track is not proof of a stable stream. Brief connections
+    // used to reset the counter immediately, repeating "1/5" forever (#177).
+    if (!this._stableTimer) {
+      const generation = this._streamGeneration;
+      this._stableTimer = setTimeout(() => {
+        if (generation !== this._streamGeneration) return;
+        this._stableTimer = null;
+        if (generation === this._streamGeneration && this._connected && this.isConnected &&
+            (this.pc?.connectionState === "connected" ||
+             ["connected", "completed"].includes(this.pc?.iceConnectionState))) {
+          this._retryCount = 0;
+        }
+      }, 30000);
+    }
 
     clearTimeout(this._requestTimeout);
 
@@ -556,6 +613,36 @@ class AlarmWebRTCCard extends HTMLElement {
     return out;
   }
 
+  async _addRemoteCandidate(pc, candidate, generation) {
+    if (generation !== this._streamGeneration || pc !== this.pc) return;
+    // Janus can trickle before its offer. Browsers reject those candidates
+    // until setRemoteDescription completes; retain them for this peer only.
+    const value = candidate?.completed ? null : candidate;
+    if (!pc.remoteDescription) {
+      const pending = this._remoteCandidates.get(pc) || [];
+      pending.push(value);
+      this._remoteCandidates.set(pc, pending);
+      return;
+    }
+    await pc.addIceCandidate(value);
+  }
+
+  async _setRemoteDescription(pc, description, generation) {
+    await pc.setRemoteDescription(description);
+    if (generation !== this._streamGeneration || pc !== this.pc) return;
+    const pending = this._remoteCandidates.get(pc) || [];
+    this._remoteCandidates.delete(pc);
+    for (const candidate of pending) {
+      if (generation !== this._streamGeneration || pc !== this.pc) return;
+      try {
+        await pc.addIceCandidate(candidate);
+      } catch {
+        // One unusable candidate must not discard other viable routes.
+        this._log("Queued ICE candidate rejected");
+      }
+    }
+  }
+
   async _startLegacy(config) {
     const generation = this._streamGeneration;
     const pc = new RTCPeerConnection({
@@ -656,7 +743,7 @@ class AlarmWebRTCCard extends HTMLElement {
           };
         }
 
-        await pc.setRemoteDescription(remoteOffer);
+        await this._setRemoteDescription(pc, remoteOffer, generation);
         if (generation !== this._streamGeneration) return;
         const answer = await pc.createAnswer();
         if (generation !== this._streamGeneration) return;
@@ -691,7 +778,7 @@ class AlarmWebRTCCard extends HTMLElement {
 
       if (data.ice) {
         try {
-          await pc.addIceCandidate(data.ice);
+          await this._addRemoteCandidate(pc, data.ice, generation);
         if (generation !== this._streamGeneration) return;
         } catch (e) {
           this._log("Failed to add ICE candidate", e);
@@ -988,7 +1075,7 @@ class AlarmWebRTCCard extends HTMLElement {
           remoteJsep = { type: remoteJsep.type, sdp: this._patchAppleOfferSdp(remoteJsep.sdp) };
         }
 
-        await pc.setRemoteDescription(remoteJsep);
+        await this._setRemoteDescription(pc, remoteJsep, generation);
         if (generation !== this._streamGeneration) return;
 
         const answer = await pc.createAnswer();
@@ -1008,7 +1095,7 @@ class AlarmWebRTCCard extends HTMLElement {
 
       if (msg.candidate) {
         try {
-          await pc.addIceCandidate(msg.candidate);
+          await this._addRemoteCandidate(pc, msg.candidate, generation);
         if (generation !== this._streamGeneration) return;
         } catch (err) {
           this._log("Failed to add Janus candidate", err);
@@ -1083,7 +1170,11 @@ class AlarmWebRTCCard extends HTMLElement {
     if (video?.srcObject && video.paused) video.play().catch(() => {});
     // A genuine dashboard return gets a fresh retry budget. Reparenting an
     // active stream during rotation must keep its existing session intact.
-    if (!this._connected && !this._connecting && !this._requesting) this._retryCount = 0;
+    if (this._wasRemoved) {
+      this._retryCount = 0;
+      this._retryWindow = [];
+      this._wasRemoved = false;
+    }
     if (this._hass) this.hass = this._hass;
   }
 
@@ -1092,6 +1183,7 @@ class AlarmWebRTCCard extends HTMLElement {
     this._disconnectGrace = setTimeout(() => {
       this._disconnectGrace = null;
       if (this.isConnected) return;
+      this._wasRemoved = true;
       clearTimeout(this._requestTimeout);
       clearTimeout(this._retryTimer);
       this._retryTimer = null;

@@ -8,6 +8,7 @@ analytics rule must not look like a person arriving.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
 
@@ -29,6 +30,7 @@ CATEGORY_NAMES = {
 }
 CATEGORY_IDS = {0: "person", 104: "person", 105: "person", 1: "vehicle", 102: "vehicle", 103: "vehicle", 101: "animal", 4: "package"}
 DETECTION_CLEAR_SECONDS = 10
+_LOGGER = logging.getLogger(__name__)
 
 
 def detected_objects(event_type: int, extra: str) -> set[str]:
@@ -49,6 +51,24 @@ def detected_objects(event_type: int, extra: str) -> set[str]:
     return result
 
 
+@callback
+def log_camera_detection(message: Any, *, sources: dict[str, int] | None = None) -> None:
+    """Log only the event type and allowlisted object classes."""
+    if (
+        not _LOGGER.isEnabledFor(logging.DEBUG)
+        or not isinstance(message, DeviceActivityMessage)
+        or message.event_type not in (71, 210)
+    ):
+        return
+    classifications = detected_objects(message.event_type, message.extra)
+    _LOGGER.debug(
+        "Camera analytics event type=%s classifications=%s%s",
+        message.event_type,
+        ", ".join(sorted(classifications)) or "none",
+        f" source={sources[message.id]}" if sources and message.id in sources else "",
+    )
+
+
 class CameraDetectionSensor(BinarySensorEntity):
     """A classification pulse, extended by each subsequent detection."""
 
@@ -57,7 +77,9 @@ class CameraDetectionSensor(BinarySensorEntity):
     _attr_device_class = BinarySensorDeviceClass.MOTION
     _attr_is_on = False
 
-    def __init__(self, hub: AlarmHub, resource_id: str, classification: str) -> None:
+    def __init__(
+        self, hub: AlarmHub, resource_id: str, classification: str, *, camera_name: str | None = None
+    ) -> None:
         """Attach to the existing camera device without changing its entity ID."""
         self._hub = hub
         self._resource_id = resource_id
@@ -65,7 +87,7 @@ class CameraDetectionSensor(BinarySensorEntity):
         self._cancel_clear: CALLBACK_TYPE | None = None
         self._attr_unique_id = f"{resource_id}_{classification}_detected"
         self._attr_name = f"{classification.title()} detected"
-        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, f"camera_{resource_id}")})
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, f"camera_{resource_id}")}, name=camera_name)
 
     @property
     def available(self) -> bool:

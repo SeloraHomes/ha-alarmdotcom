@@ -3,13 +3,12 @@
 # requirements live in custom_components/alarmdotcom/manifest.json;
 # `just setup` and CI install both.
 colorlog==6.12.0
-homeassistant==2026.10.4
-# pytest-homeassistant-custom-component's version tracks Home Assistant core
-# closely - bump it together with the homeassistant pin above, or tests may
-# break due to API drift between core and this test helper.
-pytest-homeassistant-custom-component==0.13.375
-pytest==9.0.3
-pytest-asyncio==1.4.0
+homeassistant==2026.12.1
+# Home Assistant's official test helper; keep it on the same release as the
+# homeassistant pin above.
+pytest-homeassistant==2026.12.1
+pytest==9.2.0
+pytest-asyncio==1.5.0
 # habluetooth 10 dropped util.recover_adapter, which the helper above still
 # patches in every test's setup. Drop this cap once the helper stops patching it.
 habluetooth<10
